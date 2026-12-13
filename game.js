@@ -48,8 +48,82 @@
   const keys = {};
   const joy = { active: false, vx: 0, vy: 0, touchId: null };
 
+  // --- MOBILE VIEWPORT & KEYBOARD STABILITY ---
+  let stableW = window.innerWidth;
+  let stableH = window.innerHeight;
+  let lastViewportWidth = window.innerWidth;
+  let savedScrollY = 0;
+  let canvasResizeFn = null;
+
+  function isEditableEl(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range'].includes(t);
+    }
+    return false;
+  }
+
+  function isCoarsePointer() {
+    return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  }
+
+  function applyStableViewport(force) {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (!force) {
+      if (w === lastViewportWidth && isEditableEl(document.activeElement)) return false;
+      if (w === lastViewportWidth && isCoarsePointer() && !document.fullscreenElement) return false;
+    }
+    lastViewportWidth = w;
+    stableW = w;
+    stableH = h;
+    document.documentElement.style.setProperty('--stable-vh', h + 'px');
+    return true;
+  }
+
+  function setupViewportStability() {
+    applyStableViewport(true);
+    const restoreScroll = () => {
+      if (!isEditableEl(document.activeElement) && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        window.scrollTo(0, 0);
+      }
+    };
+    document.addEventListener('focusin', (e) => {
+      if (!isEditableEl(e.target)) return;
+      savedScrollY = window.scrollY || 0;
+      requestAnimationFrame(() => {
+        if (window.scrollY !== savedScrollY) window.scrollTo(0, savedScrollY);
+      });
+    });
+    document.addEventListener('focusout', (e) => {
+      if (!isEditableEl(e.target)) return;
+      requestAnimationFrame(restoreScroll);
+      setTimeout(restoreScroll, 120);
+      setTimeout(restoreScroll, 300);
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('scroll', restoreScroll);
+    }
+    window.addEventListener('orientationchange', () => {
+      setTimeout(() => {
+        applyStableViewport(true);
+        if (canvasResizeFn) canvasResizeFn(true);
+        restoreScroll();
+      }, 150);
+    });
+    document.addEventListener('fullscreenchange', () => {
+      applyStableViewport(true);
+      if (canvasResizeFn) canvasResizeFn(true);
+    });
+  }
+
   // --- INIT ---
   function init() {
+    setupViewportStability();
     renderColorPicker('color-picker', false);
     renderColorPicker('lobby-color-picker', true);
     bindUIEvents();
@@ -1120,7 +1194,7 @@
     const spawn = () => {
       if (destroyed >= goal || $('task-modal').classList.contains('hidden')) return;
       const b = document.createElement('button'); b.className = 'asteroid-btn';
-      b.style.left = (20 + Math.random() * 265) + 'px'; b.style.top = (20 + Math.random() * 145) + 'px';
+      b.style.left = (6 + Math.random() * 74) + '%'; b.style.top = (8 + Math.random() * 68) + '%';
       b.onclick = () => { W.SFX.click(); b.remove(); destroyed++; st.textContent = `Asteroids: ${destroyed} / ${goal}`; if (destroyed >= goal) setTimeout(onWin, 160); else spawn(); };
       arena.appendChild(b);
     };
@@ -1132,7 +1206,7 @@
     const arena = document.createElement('div'); arena.className = 'radar-arena'; arena.style.background = '#13242b';
     for (let i = 0; i < left; i++) {
       const b = document.createElement('button'); b.className = 'leaf-btn';
-      b.style.left = (25 + Math.random() * 260) + 'px'; b.style.top = (20 + Math.random() * 155) + 'px';
+      b.style.left = (6 + Math.random() * 76) + '%'; b.style.top = (8 + Math.random() * 72) + '%';
       b.onclick = () => { W.SFX.click(); b.remove(); if (--left <= 0) setTimeout(onWin, 160); };
       arena.appendChild(b);
     }
@@ -1157,16 +1231,24 @@
   function buildHoldGame(container, label, secs, onWin) {
     let holding = false, progress = 0, done = false;
     const btn = document.createElement('button'); btn.className = 'hold-btn'; btn.textContent = label;
-    const bar = document.createElement('div'); bar.className = 'progress-track'; bar.style.width = '250px';
+    const bar = document.createElement('div'); bar.className = 'progress-track'; bar.style.width = 'min(250px, 100%)';
     const fill = document.createElement('div'); fill.className = 'progress-fill'; bar.appendChild(fill);
+    const stopHold = () => { holding = false; };
     btn.onmousedown = btn.ontouchstart = (e) => { e.preventDefault(); holding = true; };
-    window.addEventListener('mouseup', () => { holding = false; });
-    window.addEventListener('touchend', () => { holding = false; });
+    window.addEventListener('mouseup', stopHold);
+    window.addEventListener('touchend', stopHold);
+    window.addEventListener('touchcancel', stopHold);
+    const cleanup = () => {
+      clearInterval(iv);
+      window.removeEventListener('mouseup', stopHold);
+      window.removeEventListener('touchend', stopHold);
+      window.removeEventListener('touchcancel', stopHold);
+    };
     const iv = setInterval(() => {
-      if ($('task-modal').classList.contains('hidden')) { clearInterval(iv); return; }
+      if ($('task-modal').classList.contains('hidden')) { cleanup(); return; }
       if (holding && !done) {
         progress += 0.05 / secs; fill.style.width = Math.min(100, progress * 100) + '%';
-        if (progress >= 1) { done = true; clearInterval(iv); onWin(); }
+        if (progress >= 1) { done = true; cleanup(); onWin(); }
       }
     }, 50);
     container.append(btn, bar);
@@ -1369,12 +1451,15 @@
   let lastTime = performance.now(), netAccum = 0;
 
   function setupCanvas() {
-    const resize = () => {
+    const resize = (force) => {
+      if (!force && !applyStableViewport(false)) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
+      canvas.width = stableW * dpr; canvas.height = stableH * dpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
-    window.addEventListener('resize', resize); resize();
+    canvasResizeFn = resize;
+    window.addEventListener('resize', () => resize(false));
+    resize(true);
   }
 
   function loop(now) {
@@ -1385,7 +1470,7 @@
       updateLocalMovement(dt, true);
       if (!isHost) interpolateRemotes(dt);
       syncNetwork(dt);
-      W.renderLobby(ctx, window.innerWidth, window.innerHeight, state, localId, now);
+      W.renderLobby(ctx, stableW, stableH, state, localId, now);
       updateProximityVoice();
     } else if (state.phase === 'playing') {
       updateLocalMovement(dt, false);
@@ -1408,7 +1493,7 @@
         interpolateRemotes(dt);
       }
       syncNetwork(dt);
-      W.renderGame(ctx, window.innerWidth, window.innerHeight, state, localId, now);
+      W.renderGame(ctx, stableW, stableH, state, localId, now);
       updateProximityVoice();
 
       if (mapOpen) W.renderMiniMap($('mapCanvas'), state, localId);
@@ -1614,7 +1699,7 @@
     };
 
     window.addEventListener('keydown', (e) => {
-      if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+      if (isEditableEl(document.activeElement)) return;
       keys[e.code] = true;
       if (e.code === 'KeyE') triggerUse();
       if (state.phase !== 'playing') return;
