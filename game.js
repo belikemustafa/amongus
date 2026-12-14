@@ -133,8 +133,11 @@
     const params = new URLSearchParams(window.location.search);
     const inviteRoom = params.get('room');
     if (inviteRoom) {
-      $('room-code-input').value = inviteRoom.toUpperCase().slice(0, 6);
-      $('menu-status').textContent = `Invite detected for room ${inviteRoom.toUpperCase()} — click Join!`;
+      const safeRoom = inviteRoom.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (safeRoom) {
+        $('room-code-input').value = safeRoom;
+        $('menu-status').textContent = `Invite detected for room ${safeRoom} — click Join!`;
+      }
     }
     const savedName = localStorage.getItem('voidcrew_name');
     if (savedName) $('player-name').value = savedName;
@@ -1026,7 +1029,7 @@
       if (p.id === localId || !p.alive) continue;
       const card = document.createElement('div');
       card.className = 'player-card'; card.style.cursor = 'pointer';
-      card.innerHTML = `<div class="avatar-dot" style="background:${p.color}"></div><span class="player-card-name">${escapeHtml(p.name)}</span>`;
+      card.innerHTML = `<div class="avatar-dot" style="background:${safeColor(p.color)}"></div><span class="player-card-name">${escapeHtml(p.name)}</span>`;
       card.onclick = () => {
         abilityCdLocal = 25;
         $('morph-modal').classList.add('hidden');
@@ -1052,7 +1055,7 @@
     for (const p of Object.values(state.players)) {
       const card = document.createElement('div'); card.className = 'vital-card';
       const st = p.disconnected ? 'D/C' : (p.alive ? 'OK' : 'DEAD');
-      card.innerHTML = `<div class="avatar-dot" style="background:${p.color}"></div><span class="player-card-name">${escapeHtml(p.name)}</span>
+      card.innerHTML = `<div class="avatar-dot" style="background:${safeColor(p.color)}"></div><span class="player-card-name">${escapeHtml(p.name)}</span>
         <span class="vital-state ${p.alive ? 'vital-ok' : 'vital-dead'}">${st}</span>`;
       grid.appendChild(card);
     }
@@ -1286,7 +1289,7 @@
     const list = $('lobby-players'); list.innerHTML = '';
     for (const p of players) {
       const card = document.createElement('div'); card.className = 'player-card';
-      card.innerHTML = `<div class="avatar-dot" style="background:${p.color}"></div>
+      card.innerHTML = `<div class="avatar-dot" style="background:${safeColor(p.color)}"></div>
         <span class="player-card-name">${escapeHtml(p.name)}</span>
         ${p.isHost ? '<span class="player-tag">HOST</span>' : (p.isBot ? '<span class="player-tag bot">BOT</span>' : '')}`;
       list.appendChild(card);
@@ -1346,7 +1349,7 @@
       box.innerHTML = `<div style="color:#fca5a5;font-weight:800">SABOTAGE & ELIMINATE</div><div style="font-size:0.74rem;color:#94a3b8">Use Blast Doors, Vents, and Sabotages to isolate crewmates.</div>`;
     } else {
       box.innerHTML = (me.tasks || []).map((t) =>
-        `<div class="task-item ${t.done ? 'done' : ''}"><span>${t.room}: ${t.label}</span><span>${t.done ? '✓' : '•'}</span></div>`
+        `<div class="task-item ${t.done ? 'done' : ''}"><span>${escapeHtml(t.room)}: ${escapeHtml(t.label)}</span><span>${t.done ? '✓' : '•'}</span></div>`
       ).join('');
     }
 
@@ -1385,11 +1388,11 @@
       const hasVoted = state.meeting.votes[p.id] !== undefined;
       card.className = 'vote-card' + (!p.alive ? ' dead' : '') + (myVote === p.id ? ' selected' : '') + (!canVote ? ' disabled' : '');
       const chips = (votersFor[p.id] || []).map((vp) =>
-        `<span class="voter-chip" style="background:${state.settings.anonVotes ? '#64748b' : (vp ? vp.color : '#64748b')}"></span>`
+        `<span class="voter-chip" style="background:${state.settings.anonVotes ? '#64748b' : safeColor(vp ? vp.color : '#64748b')}"></span>`
       ).join('');
       card.innerHTML = `
         <div class="vote-card-top">
-          <div class="avatar-dot" style="background:${p.color}"></div>
+          <div class="avatar-dot" style="background:${safeColor(p.color)}"></div>
           <div><div class="player-card-name">${escapeHtml(p.name)}</div>
             <div style="font-size:0.68rem;color:#94a3b8">${p.alive ? 'Alive' : 'DECEASED'}</div></div>
           ${hasVoted ? '<span class="vote-badge">VOTED</span>' : ''}
@@ -1402,7 +1405,7 @@
     }
 
     $('skip-voters').innerHTML = state.meeting.tallyPhase
-      ? (votersFor['skip'] || []).map((vp) => `<span class="voter-chip" style="background:${state.settings.anonVotes ? '#64748b' : (vp ? vp.color : '#64748b')}"></span>`).join('')
+      ? (votersFor['skip'] || []).map((vp) => `<span class="voter-chip" style="background:${state.settings.anonVotes ? '#64748b' : safeColor(vp ? vp.color : '#64748b')}"></span>`).join('')
       : '';
 
     $('btn-skip-vote').disabled = !canVote;
@@ -1416,7 +1419,7 @@
     if (me && !me.alive) msgs.push(...state.meeting.ghostChat.map((m) => ({ ...m, ghost: true })));
     const chatBox = $('chat-messages');
     chatBox.innerHTML = msgs.map((m) =>
-      `<div class="chat-msg ${m.ghost ? 'ghost-msg' : ''}"><span class="sender" style="color:${m.color}">${escapeHtml(m.name)}:</span>${escapeHtml(m.text)}</div>`
+      `<div class="chat-msg ${m.ghost ? 'ghost-msg' : ''}"><span class="sender" style="color:${safeColor(m.color)}">${escapeHtml(m.name)}:</span>${escapeHtml(m.text)}</div>`
     ).join('');
     chatBox.scrollTop = chatBox.scrollHeight;
   }
@@ -1733,6 +1736,10 @@
     zone.addEventListener('touchmove', (e) => { e.preventDefault(); for (const t of e.changedTouches) if (t.identifier === joy.touchId) update(t.clientX, t.clientY); }, { passive: false });
     const reset = () => { joy.active = false; joy.vx = 0; joy.vy = 0; joy.touchId = null; knob.style.transform = 'translate(0,0)'; };
     zone.addEventListener('touchend', reset); zone.addEventListener('touchcancel', reset);
+  }
+
+  function safeColor(val) {
+    return /^#[0-9a-fA-F]{3,8}$/.test(String(val || '').trim()) ? String(val).trim() : '#64748b';
   }
 
   function escapeHtml(str) {
