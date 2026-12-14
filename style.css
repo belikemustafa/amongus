@@ -437,3 +437,29 @@ input[type="text"]:focus, select:focus { border-color: var(--accent-teal); }
   .action-btn { width: 54px; height: 54px; }
   .sabotage-menu, .vent-controls { bottom: calc(max(10px, env(safe-area-inset-bottom)) + 124px); }
 }
+
+:is(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .btn:hover, .hud-icon-btn:hover, .action-btn:hover, .vote-card:hover {
+    transform: none;
+  }
+}
+
+.btn:active:not(:disabled),
+.hud-icon-btn:active:not(:disabled),
+.action-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
