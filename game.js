@@ -7,11 +7,35 @@
     config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }] }
   };
 
+  // --- SECURITY ALLOWLISTS & HELPERS ---
+  const VALID_COLOR_HEXES = new Set(W.COLORS.map((c) => c.hex));
+  const VALID_DOOR_ROOMS = new Set(W.DOORS.map((d) => d.room));
+  const ALLOWED_SABOTAGES = new Set(['lights', 'reactor', 'o2', 'comms']);
+  const ALLOWED_SFX = new Set(['kill', 'task', 'alarm', 'vent', 'door', 'click', 'chat']);
+
+  function sanitizeText(val, maxLen) {
+    return String(val ?? '')
+      .normalize('NFKC')
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g, '')
+      .trim()
+      .slice(0, maxLen);
+  }
+
+  function toNullMap(obj) {
+    const out = Object.create(null);
+    if (!obj || typeof obj !== 'object') return out;
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
   // --- NETWORK & PROXIMITY VOICE STATE ---
   let peer = null, isHost = false, hostConn = null;
-  const clientConns = {};
+  let clientConns = Object.create(null);
   let localStream = null, micEnabled = false;
-  const voicePeers = {}; // peerId -> { call, gain, audioEl }
+  let voicePeers = Object.create(null); // peerId -> { call, gain, audio }
 
   let localId = null, roomCode = '', selectedColor = W.COLORS[0].hex;
   let activeTask = null, activeSabFix = null, activeConsole = null;
@@ -19,8 +43,8 @@
   let killCooldownLocal = 0, sabCooldownLocal = 0, abilityCdLocal = 0, ventCdLocal = 0;
   let vitalsBattery = 100;
 
-  const remoteTargets = {};
-  const doorCdLocal = {};
+  let remoteTargets = Object.create(null);
+  let doorCdLocal = Object.create(null);
   let state = createEmptyState();
 
   function createEmptyState() {
@@ -31,15 +55,17 @@
         anonVotes: false, confirmEjects: true,
         roles: { shifter: true, engineer: true, scientist: true, sheriff: true }
       },
-      players: {},
+      players: Object.create(null),
       bodies: [],
       sabotage: null,     // { type, timer, o2FixedA, o2FixedB }
-      lockedDoors: {},    // room -> remaining seconds
-      ventAnims: {},      // ventId -> timestamp
+      lockedDoors: Object.create(null),    // room -> remaining seconds
+      ventAnims: Object.create(null),      // ventId -> timestamp
       meeting: null,      // { reason, callerName, timer, votes, tallyPhase, chat, ghostChat }
       eject: null,
       winner: null,
-      taskProgress: 0
+      taskProgress: 0,
+      _lastSabAt: 0,
+      _doorCd: Object.create(null)
     };
   }
 
@@ -140,7 +166,7 @@
       }
     }
     const savedName = localStorage.getItem('voidcrew_name');
-    if (savedName) $('player-name').value = savedName;
+    if (savedName) $('player-name').value = sanitizeText(savedName, 14);
     requestAnimationFrame(loop);
   }
 
@@ -171,7 +197,8 @@
   }
 
   function getCallsign() {
-    const v = $('player-name').value.trim() || ('Crew' + Math.floor(100 + Math.random() * 899));
+    const clean = sanitizeText($('player-name').value, 14);
+    const v = clean || ('Crew' + Math.floor(100 + Math.random() * 899));
     localStorage.setItem('voidcrew_name', v);
     return v;
   }
@@ -221,7 +248,9 @@
   }
 
   function attachVoiceStream(pid, call) {
+    voicePeers[pid] = { call, gain: null, audio: null };
     call.on('stream', (remoteStream) => {
+      if (!voicePeers[pid] || voicePeers[pid].call !== call) return;
       W.SFX.ensure();
       const audio = new Audio();
       audio.srcObject = remoteStream;
@@ -237,7 +266,9 @@
       }
       voicePeers[pid] = { call, gain: gainNode, audio };
     });
-    call.on('close', () => { delete voicePeers[pid]; });
+    call.on('close', () => {
+      if (voicePeers[pid] && voicePeers[pid].call === call) delete voicePeers[pid];
+    });
   }
 
   function updateProximityVoice() {
@@ -271,13 +302,23 @@
   // --- PEERJS NETWORKING ---
   function generateCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
     let s = '';
-    for (let i = 0; i < 5; i++) s += chars[Math.floor(Math.random() * chars.length)];
+    for (let i = 0; i < 6; i++) s += chars[bytes[i] % chars.length];
     return s;
   }
 
   function setupPeerVoiceListener() {
     peer.on('call', (call) => {
+      if (!Object.hasOwn(state.players, call.peer) || state.players[call.peer].isBot) {
+        call.close();
+        return;
+      }
+      if (voicePeers[call.peer] && voicePeers[call.peer].call) {
+        try { voicePeers[call.peer].call.close(); } catch (_) {}
+        delete voicePeers[call.peer];
+      }
       call.answer(localStream || undefined);
       attachVoiceStream(call.peer, call);
     });
@@ -294,6 +335,7 @@
     setupPeerVoiceListener();
     peer.on('open', (id) => {
       isHost = true; localId = id;
+      clientConns = Object.create(null);
       state = createEmptyState();
       state.phase = 'lobby';
       addPlayerToState(id, name, selectedColor, false, true);
@@ -303,11 +345,15 @@
     });
 
     peer.on('connection', (conn) => {
+      if (typeof conn.peer !== 'string' || conn.peer === '__proto__' || conn.peer === 'constructor' || conn.peer === 'prototype') {
+        conn.close();
+        return;
+      }
       conn.on('open', () => { clientConns[conn.peer] = conn; });
       conn.on('data', (msg) => handleHostReceive(conn, msg));
       conn.on('close', () => {
-        delete clientConns[conn.peer];
-        if (state.players[conn.peer]) {
+        if (clientConns[conn.peer] === conn) delete clientConns[conn.peer];
+        if (Object.hasOwn(state.players, conn.peer)) {
           if (state.phase === 'lobby') delete state.players[conn.peer];
           else {
             state.players[conn.peer].alive = false;
@@ -325,7 +371,8 @@
   function joinRoom() {
     W.SFX.startAmbience();
     const name = getCallsign();
-    const code = $('room-code-input').value.trim().toUpperCase();
+    const code = $('room-code-input').value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    $('room-code-input').value = code;
     if (code.length < 4) { $('menu-status').textContent = 'Enter a valid room code.'; return; }
     roomCode = code;
     $('menu-status').textContent = `Boarding Dropship ${code}...`;
@@ -350,7 +397,7 @@
 
   function sendToPeer(pid, msg) {
     if (pid === localId) handleClientReceive(msg);
-    else if (clientConns[pid] && clientConns[pid].open) clientConns[pid].send(msg);
+    else if (Object.hasOwn(clientConns, pid) && clientConns[pid] && clientConns[pid].open) clientConns[pid].send(msg);
   }
 
   function broadcast(msg) {
@@ -358,28 +405,107 @@
     for (const c of Object.values(clientConns)) if (c.open) c.send(msg);
   }
 
+  function projectStateFor(recipientId) {
+    const viewer = Object.hasOwn(state.players, recipientId) ? state.players[recipientId] : null;
+    const revealAll = state.phase === 'gameover' || (viewer && !viewer.alive);
+    const viewerIsImp = !!(viewer && viewer.role === 'impostor');
+
+    const projectedPlayers = Object.create(null);
+    for (const [id, p] of Object.entries(state.players)) {
+      const isSelf = id === recipientId;
+      const showImp = viewerIsImp && p.role === 'impostor';
+      const copy = {
+        id: p.id,
+        name: p.name,
+        color: p.color,
+        isBot: p.isBot,
+        isHost: p.isHost,
+        x: p.x,
+        y: p.y,
+        facing: p.facing,
+        moving: p.moving,
+        alive: p.alive,
+        inVent: p.inVent,
+        watchingCams: p.watchingCams,
+        disguise: p.disguise ? { name: p.disguise.name, color: p.disguise.color, timer: p.disguise.timer } : null,
+        disconnected: p.disconnected
+      };
+      if (p.teleported) copy.teleported = true;
+      if (isSelf) {
+        copy.role = p.role;
+        copy.subRole = p.subRole;
+        copy.emergLeft = p.emergLeft;
+        copy.tasks = p.tasks;
+      } else if (revealAll) {
+        copy.role = p.role;
+        copy.subRole = p.subRole;
+      } else if (showImp) {
+        copy.role = 'impostor';
+        copy.subRole = null;
+      } else {
+        copy.role = 'crewmate';
+        copy.subRole = null;
+      }
+      projectedPlayers[id] = copy;
+    }
+
+    let projectedMeeting = null;
+    if (state.meeting) {
+      projectedMeeting = {
+        reason: state.meeting.reason,
+        callerName: state.meeting.callerName,
+        timer: state.meeting.timer,
+        votes: state.meeting.votes,
+        tallyPhase: state.meeting.tallyPhase,
+        chat: state.meeting.chat,
+        ghostChat: revealAll ? state.meeting.ghostChat : []
+      };
+    }
+
+    return {
+      phase: state.phase,
+      settings: state.settings,
+      players: projectedPlayers,
+      bodies: state.bodies,
+      sabotage: state.sabotage,
+      lockedDoors: state.lockedDoors,
+      ventAnims: state.ventAnims,
+      meeting: projectedMeeting,
+      eject: state.eject,
+      winner: state.winner,
+      taskProgress: state.taskProgress
+    };
+  }
+
   function broadcastState() {
     if (!isHost) return;
-    broadcast({ type: 'state', state });
+    for (const [pid, c] of Object.entries(clientConns)) {
+      if (c && c.open) c.send({ type: 'state', state: projectStateFor(pid) });
+    }
   }
 
   // --- HOST MESSAGE HANDLER ---
   function handleHostReceive(conn, msg) {
+    if (!msg || typeof msg !== 'object') return;
     const pid = conn.peer;
+    if (typeof pid !== 'string' || pid === '__proto__' || pid === 'constructor' || pid === 'prototype') return;
+
     if (msg.type === 'join') {
+      if (Object.hasOwn(state.players, pid)) return;
       if (state.phase !== 'lobby' || Object.keys(state.players).length >= 10) {
         if (conn.send) conn.send({ type: 'reject', reason: 'Room is full or match already running.' });
         return;
       }
-      addPlayerToState(pid, msg.name, pickAvailableColor(msg.color), false, false);
+      const cleanName = sanitizeText(msg.name, 14) || ('Crew' + Math.floor(100 + Math.random() * 899));
+      addPlayerToState(pid, cleanName, pickAvailableColor(msg.color), false, false);
       broadcastState();
       updateLobbyUI();
       if (micEnabled) connectVoiceToAllPeers();
       return;
     }
 
+    if (!Object.hasOwn(state.players, pid)) return;
     const p = state.players[pid];
-    if (!p) return;
 
     if (msg.type === 'setColor' && state.phase === 'lobby') {
       p.color = pickAvailableColor(msg.color);
@@ -387,20 +513,38 @@
     }
 
     if (msg.type === 'pos' && (state.phase === 'playing' || state.phase === 'lobby')) {
-      p.x = msg.x; p.y = msg.y; p.facing = msg.facing; p.moving = msg.moving;
+      if (!Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return;
+      if (state.phase === 'lobby') {
+        p.x = Math.max(W.DROPSHIP.x, Math.min(W.DROPSHIP.x + W.DROPSHIP.w, msg.x));
+        p.y = Math.max(W.DROPSHIP.y, Math.min(W.DROPSHIP.y + W.DROPSHIP.h, msg.y));
+      } else {
+        p.x = Math.max(0, Math.min(W.MAP_W, msg.x));
+        p.y = Math.max(0, Math.min(W.MAP_H, msg.y));
+      }
+      p.facing = (msg.facing === -1 || msg.facing === 'left') ? -1 : 1;
+      p.moving = Boolean(msg.moving);
       return;
     }
 
-    if (msg.type === 'cams' && state.phase === 'playing') { p.watchingCams = !!msg.active; return; }
+    if (msg.type === 'cams' && state.phase === 'playing') {
+      p.watchingCams = p.alive ? !!msg.active : false;
+      return;
+    }
 
     if (msg.type === 'kill' && state.phase === 'playing') {
+      if (typeof msg.targetId !== 'string' || !Object.hasOwn(state.players, msg.targetId)) return;
       const target = state.players[msg.targetId];
-      if (!p.alive || !target || !target.alive) return;
+      if (!p.alive || p.inVent || !target || !target.alive || target.id === p.id) return;
+      const now = Date.now();
+      const minKillMs = (state.settings.killCd || state.settings.killCooldown || 20) * 900;
+      if (now - (p._lastKillAt || 0) < minKillMs) return;
       if (Math.hypot(p.x - target.x, p.y - target.y) > 135) return;
       if (p.role === 'impostor' && target.role !== 'impostor') {
+        p._lastKillAt = now;
         executeKill(p, target);
       } else if (p.subRole === 'sheriff') {
         // Sheriff: kills Impostor, or misfires and dies if target is Crewmate!
+        p._lastKillAt = now;
         if (target.role === 'impostor') executeKill(p, target);
         else executeKill(p, p);
       }
@@ -409,8 +553,12 @@
 
     if (msg.type === 'shapeshift' && state.phase === 'playing') {
       if (!p.alive || p.subRole !== 'shifter') return;
+      const now = Date.now();
+      if (now - (p._lastShiftAt || 0) < 22500) return;
+      if (typeof msg.targetId !== 'string' || !Object.hasOwn(state.players, msg.targetId)) return;
       const t = state.players[msg.targetId];
-      if (!t) return;
+      if (!t || !t.alive || t.id === p.id) return;
+      p._lastShiftAt = now;
       p.disguise = { name: t.name, color: t.color, timer: 15 };
       broadcast({ type: 'spatialSfx', name: 'shift', x: p.x, y: p.y });
       W.SFX.playSpatial('shift', p.x, p.y, state.players[localId].x, state.players[localId].y);
@@ -419,9 +567,29 @@
 
     if (msg.type === 'ventToggle' && state.phase === 'playing') {
       if (!p.alive || (p.role !== 'impostor' && p.subRole !== 'engineer')) return;
-      p.inVent = msg.inVent;
-      if (msg.x != null) { p.x = msg.x; p.y = msg.y; }
-      if (msg.ventId != null) state.ventAnims[msg.ventId] = performance.now();
+      const entering = Boolean(msg.inVent);
+      const vent = Number.isInteger(msg.ventId) ? W.VENTS.find((v) => v.id === msg.ventId) : null;
+      if (entering) {
+        if (!vent) return;
+        if (!p.inVent) {
+          if (Math.hypot(p.x - vent.x, p.y - vent.y) > 130) return;
+        } else {
+          const curVent = W.VENTS.find((v) => Math.hypot(v.x - p.x, v.y - p.y) < 60);
+          if (curVent && curVent.net !== vent.net) return;
+        }
+        p.inVent = true;
+        p.x = vent.x;
+        p.y = vent.y;
+        state.ventAnims[vent.id] = performance.now();
+      } else {
+        if (!p.inVent) return;
+        p.inVent = false;
+        if (vent && Math.hypot(p.x - vent.x, p.y - vent.y) < 60) {
+          p.x = vent.x;
+          p.y = vent.y;
+          state.ventAnims[vent.id] = performance.now();
+        }
+      }
       broadcast({ type: 'spatialSfx', name: 'vent', x: p.x, y: p.y });
       W.SFX.playSpatial('vent', p.x, p.y, state.players[localId].x, state.players[localId].y);
       broadcastState(); return;
@@ -429,6 +597,11 @@
 
     if (msg.type === 'lockDoor' && state.phase === 'playing') {
       if (!p.alive || p.role !== 'impostor') return;
+      if (typeof msg.room !== 'string' || !VALID_DOOR_ROOMS.has(msg.room)) return;
+      const now = Date.now();
+      if (!state._doorCd) state._doorCd = Object.create(null);
+      if (now - (state._doorCd[msg.room] || 0) < 18000) return;
+      state._doorCd[msg.room] = now;
       state.lockedDoors[msg.room] = 10;
       const door = W.DOORS.find((d) => d.room === msg.room);
       if (door) {
@@ -439,56 +612,75 @@
     }
 
     if (msg.type === 'taskDone' && state.phase === 'playing') {
+      if (p.role !== 'crewmate' || typeof msg.taskId !== 'string') return;
       const t = (p.tasks || []).find((x) => x.id === msg.taskId);
-      if (t && !t.done) {
-        t.done = true; recalcTaskProgress(); checkWinConditions(); broadcastState();
-      }
+      const taskDef = W.TASKS.find((x) => x.id === msg.taskId);
+      if (!t || t.done || !taskDef) return;
+      if (Math.hypot(p.x - taskDef.x, p.y - taskDef.y) > 170) return;
+      t.done = true; recalcTaskProgress(); checkWinConditions(); broadcastState();
       return;
     }
 
     if (msg.type === 'sabotageStart' && state.phase === 'playing') {
       if (!p.alive || p.role !== 'impostor' || state.sabotage) return;
+      if (typeof msg.sabType !== 'string' || !ALLOWED_SABOTAGES.has(msg.sabType)) return;
+      const now = Date.now();
+      if (now - (state._lastSabAt || 0) < 21600) return;
+      state._lastSabAt = now;
       const timer = msg.sabType === 'reactor' ? 40 : (msg.sabType === 'o2' ? 35 : 0);
       state.sabotage = { type: msg.sabType, timer, o2FixedA: false, o2FixedB: false };
       broadcast({ type: 'sfx', name: 'alarm' }); W.SFX.alarm(); broadcastState(); return;
     }
 
     if (msg.type === 'sabotageFix' && state.phase === 'playing') {
-      if (!state.sabotage) return;
+      if (!p.alive || !state.sabotage) return;
+      if (typeof msg.sabType !== 'string' || !Object.hasOwn(W.SABOTAGES, msg.sabType)) return;
+      const sabDef = W.SABOTAGES[msg.sabType];
+      if (Math.hypot(p.x - sabDef.x, p.y - sabDef.y) > 170) return;
+      let fixed = false;
       if (state.sabotage.type === 'o2') {
-        if (msg.sabType === 'o2_a') state.sabotage.o2FixedA = true;
-        if (msg.sabType === 'o2_b') state.sabotage.o2FixedB = true;
+        if (msg.sabType === 'o2_a') { state.sabotage.o2FixedA = true; fixed = true; }
+        if (msg.sabType === 'o2_b') { state.sabotage.o2FixedB = true; fixed = true; }
         if (state.sabotage.o2FixedA && state.sabotage.o2FixedB) state.sabotage = null;
       } else if (state.sabotage.type === msg.sabType) {
         state.sabotage = null;
+        fixed = true;
       }
+      if (!fixed) return;
       broadcast({ type: 'sfx', name: 'task' }); W.SFX.task(); broadcastState(); return;
     }
 
     if (msg.type === 'report' && state.phase === 'playing') {
-      if (!p.alive) return;
+      if (!p.alive || p.inVent) return;
+      if (!state.bodies.some((b) => Math.hypot(p.x - b.x, p.y - b.y) <= 180)) return;
       startMeeting('DEAD BODY REPORTED', `${p.name} reported a body!`); return;
     }
 
     if (msg.type === 'emergency' && state.phase === 'playing') {
-      if (!p.alive || state.sabotage || (p.emergLeft || 0) <= 0) return;
+      if (!p.alive || p.inVent || state.sabotage || (p.emergLeft || 0) <= 0) return;
+      if (Math.hypot(p.x - W.EMERGENCY_POS.x, p.y - W.EMERGENCY_POS.y) > 180) return;
       p.emergLeft--;
       startMeeting('EMERGENCY MEETING', `${p.name} called an emergency meeting!`); return;
     }
 
     if (msg.type === 'chat' && state.phase === 'meeting') {
-      const text = String(msg.text || '').trim().slice(0, 120);
+      const text = sanitizeText(msg.text, 120);
       if (!text) return;
       if (p.alive) {
         state.meeting.chat.push({ name: p.name, color: p.color, text });
+        if (state.meeting.chat.length > 100) state.meeting.chat.splice(0, state.meeting.chat.length - 100);
       } else {
         state.meeting.ghostChat.push({ name: p.name + ' (Ghost)', color: '#94a3b8', text });
+        if (state.meeting.ghostChat.length > 100) state.meeting.ghostChat.splice(0, state.meeting.ghostChat.length - 100);
       }
       W.SFX.chat(); broadcast({ type: 'sfx', name: 'chat' }); broadcastState(); renderMeetingUI(); return;
     }
 
     if (msg.type === 'vote' && state.phase === 'meeting') {
-      if (!p.alive || state.meeting.tallyPhase || state.meeting.votes[pid] !== undefined) return;
+      if (!p.alive || state.meeting.tallyPhase || Object.hasOwn(state.meeting.votes, pid)) return;
+      const validTarget = msg.targetId === 'skip' ||
+        (typeof msg.targetId === 'string' && Object.hasOwn(state.players, msg.targetId) && state.players[msg.targetId].alive);
+      if (!validTarget) return;
       state.meeting.votes[pid] = msg.targetId;
       broadcastState(); renderMeetingUI(); checkAllVoted();
     }
@@ -496,11 +688,15 @@
 
   // --- CLIENT MESSAGE HANDLER ---
   function handleClientReceive(msg) {
-    if (msg.type === 'reject') { $('menu-status').textContent = msg.reason; hostConn.close(); return; }
-    if (msg.type === 'sfx') { if (W.SFX[msg.name]) W.SFX[msg.name](); return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'reject') { $('menu-status').textContent = String(msg.reason || 'Rejected'); hostConn.close(); return; }
+    if (msg.type === 'sfx') {
+      if (typeof msg.name === 'string' && ALLOWED_SFX.has(msg.name) && typeof W.SFX[msg.name] === 'function') W.SFX[msg.name]();
+      return;
+    }
     if (msg.type === 'spatialSfx') {
       const me = state.players[localId];
-      if (me) W.SFX.playSpatial(msg.name, msg.x, msg.y, me.x, me.y);
+      if (me && Number.isFinite(msg.x) && Number.isFinite(msg.y)) W.SFX.playSpatial(msg.name, msg.x, msg.y, me.x, me.y);
       return;
     }
     if (msg.type === 'killPrivate') {
@@ -509,17 +705,23 @@
       if (msg.isVictim) playKillCutscene(msg.killerColor, msg.victimColor);
       return;
     }
-    if (msg.type === 'state') {
+    if (msg.type === 'state' && msg.state && typeof msg.state === 'object') {
       const prevPhase = state.phase;
       const incoming = msg.state;
-      const myPrev = state.players[localId];
+      incoming.players = toNullMap(incoming.players);
+      incoming.lockedDoors = toNullMap(incoming.lockedDoors);
+      incoming.ventAnims = toNullMap(incoming.ventAnims);
+      if (incoming.meeting && typeof incoming.meeting === 'object') {
+        incoming.meeting.votes = toNullMap(incoming.meeting.votes);
+      }
+      const myPrev = Object.hasOwn(state.players, localId) ? state.players[localId] : null;
       const keepLocal = (prevPhase === incoming.phase) && (incoming.phase === 'playing' || incoming.phase === 'lobby')
-        && myPrev && incoming.players[localId] && !incoming.players[localId].teleported;
+        && myPrev && Object.hasOwn(incoming.players, localId) && !incoming.players[localId].teleported;
 
       for (const [id, p] of Object.entries(incoming.players)) {
         if (id !== localId) {
           remoteTargets[id] = { x: p.x, y: p.y };
-          if (state.players[id]) { p.x = state.players[id].x; p.y = state.players[id].y; }
+          if (Object.hasOwn(state.players, id)) { p.x = state.players[id].x; p.y = state.players[id].y; }
         } else if (keepLocal) {
           p.x = myPrev.x; p.y = myPrev.y; p.facing = myPrev.facing; p.moving = myPrev.moving;
         }
@@ -532,8 +734,8 @@
 
   function playKillCutscene(killerColor, victimColor) {
     closeModals();
-    $('kc-killer').style.background = killerColor;
-    $('kc-victim').style.background = victimColor;
+    $('kc-killer').style.background = safeColor(killerColor);
+    $('kc-victim').style.background = safeColor(victimColor);
     const el = $('kill-cutscene');
     el.classList.remove('hidden');
     clearTimeout(el._tid);
@@ -560,7 +762,7 @@
   // --- PLAYER & MATCH MANAGEMENT (HOST) ---
   function pickAvailableColor(preferred) {
     const used = new Set(Object.values(state.players).map((p) => p.color));
-    if (preferred && !used.has(preferred)) return preferred;
+    if (typeof preferred === 'string' && VALID_COLOR_HEXES.has(preferred) && !used.has(preferred)) return preferred;
     const free = W.COLORS.find((c) => !used.has(c.hex));
     return free ? free.hex : W.COLORS[Math.floor(Math.random() * W.COLORS.length)].hex;
   }
@@ -616,7 +818,8 @@
     const impIds = ids.slice(0, impCount);
     const crewIds = ids.slice(impCount);
 
-    state.bodies = []; state.sabotage = null; state.lockedDoors = {}; state.meeting = null; state.winner = null;
+    state.bodies = []; state.sabotage = null; state.lockedDoors = Object.create(null); state.ventAnims = Object.create(null); state.meeting = null; state.winner = null;
+    state._lastSabAt = 0; state._doorCd = Object.create(null);
 
     ids.forEach((id) => {
       const p = state.players[id];
@@ -645,6 +848,15 @@
     setTimeout(() => {
       if (state.phase !== 'reveal') return;
       state.phase = 'playing';
+      const now = Date.now();
+      const killCd = state.settings.killCd || 20;
+      const initKillOffset = Math.max(0, (killCd - Math.min(10, killCd))) * 1000;
+      Object.values(state.players).forEach((p) => {
+        p._lastKillAt = now - initKillOffset;
+        p._lastShiftAt = now - 15000;
+      });
+      state._lastSabAt = now - 12600;
+      state._doorCd = Object.create(null);
       killCooldownLocal = Math.min(10, state.settings.killCd);
       sabCooldownLocal = 10; abilityCdLocal = 8; vitalsBattery = 100;
       broadcastState(); showScreen('hud'); updateHudTasks();
@@ -688,10 +900,10 @@
   function startMeeting(reason, callerName) {
     if (!isHost || state.phase !== 'playing') return;
     state.phase = 'meeting';
-    state.sabotage = null; state.lockedDoors = {};
+    state.sabotage = null; state.lockedDoors = Object.create(null);
     state.meeting = {
       reason, callerName, timer: state.settings.voteTime,
-      votes: {}, tallyPhase: false,
+      votes: Object.create(null), tallyPhase: false,
       chat: [{ name: 'SYSTEM', color: '#e8b94d', text: `${callerName} Discuss & vote!` }],
       ghostChat: [{ name: 'GHOST CHANNEL', color: '#94a3b8', text: 'Only ghosts can read messages here.' }]
     };
@@ -718,7 +930,7 @@
 
   function resolveVotes() {
     if (!isHost || state.phase !== 'meeting') return;
-    const tally = {};
+    const tally = Object.create(null);
     for (const target of Object.values(state.meeting.votes)) tally[target] = (tally[target] || 0) + 1;
     let topTarget = 'skip', topCount = 0, tie = false;
     for (const [k, v] of Object.entries(tally)) {
@@ -726,7 +938,7 @@
       else if (v === topCount) tie = true;
     }
 
-    if (tie || topTarget === 'skip' || !state.players[topTarget]) {
+    if (tie || topTarget === 'skip' || !Object.hasOwn(state.players, topTarget)) {
       state.eject = {
         text: tie ? 'No one was ejected (Tie).' : 'No one was ejected (Skipped).',
         sub: state.settings.confirmEjects ? `${livingImpostorsCount()} Impostor(s) remain.` : '',
@@ -752,6 +964,8 @@
       if (!checkWinConditions()) {
         placePlayersAroundTable();
         state.phase = 'playing';
+        const now = Date.now();
+        Object.values(state.players).forEach((p) => { p._lastKillAt = now; });
         killCooldownLocal = state.settings.killCd;
         broadcastState(); showScreen('hud'); updateHudTasks();
       }
@@ -880,6 +1094,7 @@
             if (recent && state.players[recent[0]]) line = `I passed ${state.players[recent[0]].name} in ${recent[1].room}.`;
           }
           state.meeting.chat.push({ name: p.name, color: p.color, text: line });
+          if (state.meeting.chat.length > 100) state.meeting.chat.splice(0, state.meeting.chat.length - 100);
           renderMeetingUI(); broadcastState();
         }
         if (brain.voteDelay <= 0 && state.meeting.votes[p.id] === undefined) {
@@ -1374,11 +1589,11 @@
     const canVote = me && me.alive && myVote === null && !state.meeting.tallyPhase;
 
     // Build voter breakdown map for tallyPhase
-    const votersFor = {};
+    const votersFor = Object.create(null);
     if (state.meeting.tallyPhase) {
       for (const [voterId, targetId] of Object.entries(state.meeting.votes)) {
         if (!votersFor[targetId]) votersFor[targetId] = [];
-        votersFor[targetId].push(state.players[voterId]);
+        votersFor[targetId].push(Object.hasOwn(state.players, voterId) ? state.players[voterId] : null);
       }
     }
 
@@ -1426,7 +1641,7 @@
 
   function showEjectScreen() {
     showScreen('eject');
-    $('eject-avatar').style.background = state.eject.color;
+    $('eject-avatar').style.background = safeColor(state.eject.color);
     $('eject-text').textContent = state.eject.text;
     $('eject-sub').textContent = state.eject.sub;
   }
@@ -1443,6 +1658,26 @@
   }
 
   function leaveToMenu() {
+    if (localStream) {
+      localStream.getTracks().forEach((t) => t.stop());
+      localStream = null;
+    }
+    micEnabled = false;
+    updateMicButtons();
+    for (const pid of Object.keys(voicePeers)) {
+      const vp = voicePeers[pid];
+      if (vp) {
+        try { if (vp.call) vp.call.close(); } catch (_) {}
+        try { if (vp.audio) vp.audio.srcObject = null; } catch (_) {}
+      }
+    }
+    voicePeers = Object.create(null);
+    for (const pid of Object.keys(clientConns)) {
+      try { if (clientConns[pid]) clientConns[pid].close(); } catch (_) {}
+    }
+    clientConns = Object.create(null);
+    remoteTargets = Object.create(null);
+    doorCdLocal = Object.create(null);
     if (peer) { peer.destroy(); peer = null; }
     isHost = false; hostConn = null; state = createEmptyState();
     closeModals(); showScreen('menu');
@@ -1638,7 +1873,7 @@
 
     $('btn-play-again').onclick = () => {
       if (!isHost) return;
-      state.phase = 'lobby'; state.bodies = []; state.sabotage = null; state.lockedDoors = {};
+      state.phase = 'lobby'; state.bodies = []; state.sabotage = null; state.lockedDoors = Object.create(null); state.ventAnims = Object.create(null);
       Object.values(state.players).forEach((p) => { p.x = 480 + Math.random() * 140; p.y = 360 + Math.random() * 100; p.alive = true; p.teleported = true; });
       broadcastState(); showScreen('lobby'); updateLobbyUI();
     };

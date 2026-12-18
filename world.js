@@ -912,6 +912,7 @@
   }
 
   function shadeHex(hex, percent) {
+    if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return '#888888';
     const n = parseInt(hex.slice(1), 16);
     const r = Math.max(0, Math.min(255, (n >> 16) + percent));
     const g = Math.max(0, Math.min(255, ((n >> 8) & 0xff) + percent));
